@@ -1,0 +1,52 @@
+# One-off cleanup of the GitHub Actions history (requested by the repo owner).
+# Keeps the newest successful run of each workflow on the default branch and deletes
+# every other finished run (with its artifacts and logs), then clears the Actions cache.
+# Runs only when this file is pushed to the work branch; it is removed afterwards.
+name: Cleanup Actions history (one-off)
+
+on:
+  push:
+    branches: [claude/project-thread-m17khd]
+    paths: [".github/workflows/cleanup-actions.yml"]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old runs and caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # Wait (max ~20 min) until no other run is in progress, so it can be cleaned too.
+          for i in $(seq 1 60); do
+            busy=$(gh api "repos/$REPO/actions/runs?per_page=100" --paginate \
+              --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID) | .id" | wc -l)
+            [ "$busy" -eq 0 ] && break
+            echo "waiting for $busy run(s) to finish"; sleep 20
+          done
+          gh api "repos/$REPO/actions/runs?per_page=100" --paginate \
+            --jq '.workflow_runs[] | [.id, .workflow_id, .head_branch, (.conclusion // ""), .status, .name] | @tsv' > runs.tsv
+          echo "Runs before: $(wc -l < runs.tsv)"
+          # Newest first: the first successful default-branch run of each workflow is kept.
+          awk -F'\t' -v b="$DEFAULT" '$3==b && $4=="success" && !seen[$2]++ {print $1}' runs.tsv > keep.txt
+          echo "Keeping:"; grep -F -f keep.txt runs.tsv || true
+          deleted=0
+          while IFS=$'\t' read -r id wf branch concl status name; do
+            [ "$id" = "$GITHUB_RUN_ID" ] && continue
+            [ "$status" != "completed" ] && continue
+            grep -qx "$id" keep.txt && continue
+            gh api -X DELETE "repos/$REPO/actions/runs/$id" && deleted=$((deleted+1))
+          done < runs.tsv
+          echo "Deleted runs: $deleted"
+          for key in $(gh api "repos/$REPO/actions/caches?per_page=100" --paginate --jq '.actions_caches[].id'); do
+            gh api -X DELETE "repos/$REPO/actions/caches/$key"
+          done
+          echo "Artifacts left:"; gh api "repos/$REPO/actions/artifacts?per_page=100" --jq '.artifacts[] | "\(.name) \(.size_in_bytes)"'
+          echo "Caches left: $(gh api "repos/$REPO/actions/caches" --jq '.total_count')"
